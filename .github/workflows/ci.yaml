@@ -1,0 +1,70 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - uses: terraform-linters/setup-tflint@v4
+      - run: make validate
+      - run: make lint
+
+  e2e:
+    needs: static
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+      - name: Install kind
+        run: |
+          curl -sSLo kind https://kind.sigs.k8s.io/dl/latest/kind-linux-amd64
+          sudo install kind /usr/local/bin/kind
+      - name: Platform stack
+        run: make platform
+      - name: Workloads stack (probe deployed by Argo CD from Git)
+        run: make workloads
+      - name: Wait for Argo CD to sync the probe
+        run: |
+          export KUBECONFIG=$(terraform -chdir=platform output -raw kubeconfig)
+          for i in $(seq 1 60); do
+            s=$(kubectl -n argocd get application s3-slo-probe -o jsonpath='{.status.sync.status}/{.status.health.status}' 2>/dev/null || true)
+            echo "attempt $i: $s"
+            [ "$s" = "Synced/Healthy" ] && exit 0
+            sleep 10
+          done
+          kubectl -n argocd get application s3-slo-probe -o yaml
+          exit 1
+      - name: Probe succeeds and Prometheus has its metrics
+        run: |
+          export KUBECONFIG=$(terraform -chdir=platform output -raw kubeconfig)
+          kubectl -n s3-slo-probe rollout status deploy/s3-slo-probe --timeout=180s
+          kubectl -n monitoring port-forward svc/kube-prometheus-stack-prometheus 9090 >/dev/null 2>&1 &
+          sleep 90
+          ok=$(curl -s localhost:9090/api/v1/query --data-urlencode 'query=sum(s3probe_requests_total{result="success"})' | jq -r '.data.result[0].value[1] // "0"')
+          echo "successful probe operations: $ok"
+          test "${ok%.*}" -gt 0
+          curl -s localhost:9090/api/v1/rules | jq -e '[.data.groups[].rules[].name] | index("S3ProbeErrorBudgetFastBurn")'
+      - name: Show cluster state on failure
+        if: failure()
+        run: |
+          export KUBECONFIG=$(terraform -chdir=platform output -raw kubeconfig)
+          kubectl get pods -A
+          kubectl -n s3-slo-probe describe pods
+          kubectl -n s3-slo-probe get events --sort-by=.lastTimestamp
+      - name: Destroy
+        if: always()
+        run: make down
